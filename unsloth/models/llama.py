@@ -3476,6 +3476,27 @@ class FastLlamaModel:
         return model
 
     @staticmethod
+    def revert_lora_autograd(model):
+        """Revert custom LoRA autograd patches so standard PEFT
+        hooks fire normally. This restores original_apply_qkv, original_apply_o,
+        and deletes the instance-level MLP forward override."""
+        for layer in model.model.model.layers:
+            layer.self_attn.apply_qkv = original_apply_qkv
+            layer.self_attn.apply_o = original_apply_o
+            if 'forward' in layer.mlp.__dict__:
+                del layer.mlp.__dict__['forward']
+
+    @staticmethod
+    def setup_metaclues(model):
+        model.lora_dL_dB = {}
+        model.lora_A_ins = {}
+
+        for idx, layer in enumerate(model.model.model.layers):
+            for sub in [layer.self_attn, layer.mlp]:
+                object.__setattr__(sub, '_metaclues_model', model)
+                object.__setattr__(sub, '_metaclues_layer_idx', idx)
+
+    @staticmethod
     def for_training(model, use_gradient_checkpointing = True):
         if not hasattr(model, "parameters"):
             raise TypeError(

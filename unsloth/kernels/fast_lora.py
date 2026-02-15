@@ -87,6 +87,7 @@ class LoRA_MLP(torch.autograd.Function):
         _forward_function,
         _backward_function,
         inplace = True,
+        metaclues_info = None,
     ):
         dtype = X.dtype
 
@@ -94,6 +95,13 @@ class LoRA_MLP(torch.autograd.Function):
         g = matmul_lora(X, upW, upW_quant, upA, upB, upS)
         h = _forward_function(e, g)
         i = matmul_lora(h, downW, downW_quant, downA, downB, downS)
+
+        # Metaclues: capture lora_A inputs
+        if metaclues_info is not None:
+            model = metaclues_info['model']
+            model.lora_A_ins[metaclues_info['gate_A_key']] = X.detach().clone()
+            model.lora_A_ins[metaclues_info['up_A_key']] = X.detach().clone()
+            model.lora_A_ins[metaclues_info['down_A_key']] = h.detach().clone()
 
         ctx.custom_saved_tensors = (
             gateW,
@@ -109,6 +117,7 @@ class LoRA_MLP(torch.autograd.Function):
         )
         ctx.save_for_backward(gateA, gateB, upA, upB, downA, downB, X, e, g)
         ctx.inplace = inplace
+        ctx._metaclues_info = metaclues_info
         return i
 
     @staticmethod
@@ -129,6 +138,13 @@ class LoRA_MLP(torch.autograd.Function):
         gateA, gateB, upA, upB, downA, downB, X, e, g = ctx.saved_tensors
 
         batch, seq_len, hd = X.shape
+
+        # Metaclues: capture lora_B grad outputs (down_proj before flatten)
+        if ctx._metaclues_info is not None:
+            info = ctx._metaclues_info
+            model = info['model']
+            model.lora_dL_dB[info['down_B_key']] = (downS * dY).detach().clone()
+
         dY = dY.view(-1, dY.shape[-1])
         X = X.view(-1, X.shape[-1])
         e = e.view(-1, e.shape[-1])
@@ -156,6 +172,13 @@ class LoRA_MLP(torch.autograd.Function):
         DW = matmul_lora(dY, downW.t(), downW_quant, downB, downA, downS)
         DW, e, g = _backward_function(DW, e, g)
         h, df, de = DW, e, g
+
+        # Metaclues: capture gate/up lora_B grad outputs (reshaped to 3D)
+        if ctx._metaclues_info is not None:
+            info = ctx._metaclues_info
+            model = info['model']
+            model.lora_dL_dB[info['gate_B_key']] = (gateS * de).view(batch, seq_len, -1).detach().clone()
+            model.lora_dL_dB[info['up_B_key']] = (upS * df).view(batch, seq_len, -1).detach().clone()
 
         d_downA = torch.empty_like(downA)
         d_downB = torch.empty_like(downB)
@@ -226,7 +249,8 @@ class LoRA_MLP(torch.autograd.Function):
             None,
             None,
             None,
-        )  # _backward and _forward and inplace
+            None,  # metaclues_info
+        )  # _backward and _forward and inplace and metaclues_info
 
 
 from .swiglu import swiglu_fg_kernel, swiglu_DWf_DW_dfg_kernel
@@ -237,6 +261,21 @@ def apply_lora_mlp_swiglu(self, X, inplace = True):
     gateW, gateW_quant, gateA, gateB, gateS = get_lora_parameters(self.gate_proj)
     upW, upW_quant, upA, upB, upS = get_lora_parameters(self.up_proj)
     downW, downW_quant, downA, downB, downS = get_lora_parameters(self.down_proj)
+
+    metaclues_info = None
+    if hasattr(self, '_metaclues_model'):
+        idx = self._metaclues_layer_idx
+        prefix = f"base_model.model.model.layers.{idx}.mlp"
+        metaclues_info = {
+            'model': self._metaclues_model,
+            'gate_A_key': f'{prefix}.gate_proj.lora_A.default',
+            'up_A_key': f'{prefix}.up_proj.lora_A.default',
+            'down_A_key': f'{prefix}.down_proj.lora_A.default',
+            'gate_B_key': f'{prefix}.gate_proj.lora_B.default',
+            'up_B_key': f'{prefix}.up_proj.lora_B.default',
+            'down_B_key': f'{prefix}.down_proj.lora_B.default',
+        }
+
     out = LoRA_MLP.apply(
         X,
         gateW,
@@ -257,6 +296,7 @@ def apply_lora_mlp_swiglu(self, X, inplace = True):
         swiglu_fg_kernel,
         swiglu_DWf_DW_dfg_kernel,
         inplace,
+        metaclues_info,
     )
     return out
 
@@ -376,6 +416,7 @@ class LoRA_QKV(torch.autograd.Function):
         VB,
         VS,
         inplace = True,
+        metaclues_info = None,
     ):
         dtype = X.dtype
 
@@ -395,6 +436,13 @@ class LoRA_QKV(torch.autograd.Function):
             Q = Q.view(orig_shape[0], orig_shape[1], -1)
             K = K.view(orig_shape[0], orig_shape[1], -1)
             V = V.view(orig_shape[0], orig_shape[1], -1)
+
+        # Metaclues: capture lora_A inputs (same as forward hook on lora_A.default)
+        if metaclues_info is not None:
+            model = metaclues_info['model']
+            model.lora_A_ins[metaclues_info['q_A_key']] = X.detach().clone()
+            model.lora_A_ins[metaclues_info['k_A_key']] = X.detach().clone()
+            model.lora_A_ins[metaclues_info['v_A_key']] = X.detach().clone()
 
         ctx.custom_saved_tensors = (
             QW,
@@ -417,6 +465,7 @@ class LoRA_QKV(torch.autograd.Function):
             VB,
         )
         ctx.inplace = inplace
+        ctx._metaclues_info = metaclues_info
         return Q, K, V
 
     @staticmethod
@@ -432,6 +481,14 @@ class LoRA_QKV(torch.autograd.Function):
             VA,
             VB,
         ) = ctx.saved_tensors
+
+        # Metaclues: capture lora_B grad outputs before flattening (3D)
+        if ctx._metaclues_info is not None:
+            info = ctx._metaclues_info
+            model = info['model']
+            model.lora_dL_dB[info['q_B_key']] = (QS * dQ).detach().clone()
+            model.lora_dL_dB[info['k_B_key']] = (KS * dK).detach().clone()
+            model.lora_dL_dB[info['v_B_key']] = (VS * dV).detach().clone()
 
         batch, seq_len, hd = X.shape
         dQ = dQ.view(-1, dQ.shape[-1])
@@ -529,6 +586,7 @@ class LoRA_QKV(torch.autograd.Function):
             d_VB.t(),
             None,
             None,
+            None,  # metaclues_info
         )
 
 
@@ -537,6 +595,21 @@ def apply_lora_qkv(self, X, inplace = True):
     QW, QW_quant, QA, QB, QS = get_lora_parameters(self.q_proj)
     KW, KW_quant, KA, KB, KS = get_lora_parameters(self.k_proj)
     VW, VW_quant, VA, VB, VS = get_lora_parameters(self.v_proj)
+
+    metaclues_info = None
+    if hasattr(self, '_metaclues_model'):
+        idx = self._metaclues_layer_idx
+        prefix = f"base_model.model.model.layers.{idx}.self_attn"
+        metaclues_info = {
+            'model': self._metaclues_model,
+            'q_A_key': f'{prefix}.q_proj.lora_A.default',
+            'k_A_key': f'{prefix}.k_proj.lora_A.default',
+            'v_A_key': f'{prefix}.v_proj.lora_A.default',
+            'q_B_key': f'{prefix}.q_proj.lora_B.default',
+            'k_B_key': f'{prefix}.k_proj.lora_B.default',
+            'v_B_key': f'{prefix}.v_proj.lora_B.default',
+        }
+
     Q, K, V = LoRA_QKV.apply(
         X,
         QW,
@@ -555,6 +628,7 @@ def apply_lora_qkv(self, X, inplace = True):
         VB,
         VS,
         inplace,
+        metaclues_info,
     )
     return Q, K, V
 
@@ -589,15 +663,22 @@ class LoRA_W(torch.autograd.Function):
 
     @staticmethod
     @torch_amp_custom_fwd
-    def forward(ctx, X: torch.Tensor, W, W_quant, A, B, S):
+    def forward(ctx, X: torch.Tensor, W, W_quant, A, B, S, metaclues_info = None):
         dtype = X.dtype
         XW = matmul_lora(X, W, W_quant, A, B, S)
+
+        # Metaclues: capture lora_A input
+        if metaclues_info is not None:
+            model = metaclues_info['model']
+            model.lora_A_ins[metaclues_info['A_key']] = X.detach().clone()
+
         ctx.custom_saved_tensors = (
             W,
             W_quant,
             S,
         )
         ctx.save_for_backward(A, B, X)
+        ctx._metaclues_info = metaclues_info
         return XW
 
     @staticmethod
@@ -605,6 +686,12 @@ class LoRA_W(torch.autograd.Function):
     def backward(ctx, dY: torch.Tensor):
         W, W_quant, S = ctx.custom_saved_tensors
         A, B, X = ctx.saved_tensors
+
+        # Metaclues: capture lora_B grad output before flatten (3D)
+        if ctx._metaclues_info is not None:
+            info = ctx._metaclues_info
+            model = info['model']
+            model.lora_dL_dB[info['B_key']] = (S * dY).detach().clone()
 
         batch, seq_len, hd = X.shape
         dY = dY.reshape(-1, dY.shape[-1])  # Must be reshape
@@ -634,14 +721,25 @@ class LoRA_W(torch.autograd.Function):
         # dX += dY @ B.to(dtype).t() @ (S * A.to(dtype).t())
         dX.addmm_(dY @ B.t(), A.t(), alpha = S)
 
-        # W, W_quant, A, B, S
-        return dX.view(batch, seq_len, hd), None, None, d_A.t(), d_B.t(), None
+        # W, W_quant, A, B, S, metaclues_info
+        return dX.view(batch, seq_len, hd), None, None, d_A.t(), d_B.t(), None, None
 
 
 def apply_lora_o(self, X):
     X = _maybe_fake_quantize_activations(X, self.o_proj)
     OW, OW_quant, OA, OB, OS = get_lora_parameters(self.o_proj)
-    O = LoRA_W.apply(X, OW, OW_quant, OA, OB, OS)
+
+    metaclues_info = None
+    if hasattr(self, '_metaclues_model'):
+        idx = self._metaclues_layer_idx
+        prefix = f"base_model.model.model.layers.{idx}.self_attn"
+        metaclues_info = {
+            'model': self._metaclues_model,
+            'A_key': f'{prefix}.o_proj.lora_A.default',
+            'B_key': f'{prefix}.o_proj.lora_B.default',
+        }
+
+    O = LoRA_W.apply(X, OW, OW_quant, OA, OB, OS, metaclues_info)
     return O
 
 
